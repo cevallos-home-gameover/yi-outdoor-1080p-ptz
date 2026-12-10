@@ -86,51 +86,125 @@ jobs:
           path: dist/
           retention-days: 30
 
+
       - name: Prepare LIVE555 source
+        shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p analysis
 
-          git clone \
-            --single-branch \
+          git clone --no-single-branch \
             https://github.com/alienatedsec/yi-hack-v5.git \
             analysis/upstream-yi-hack-v5
 
           cd analysis/upstream-yi-hack-v5
+          git fetch --all --tags
 
-          INIT=src/rRTSPServer/init.rRTSPServer
+          BASE=src/rRTSPServer
+          INIT="$BASE/init.rRTSPServer"
+
+          WORK=$(mktemp -d)
+
+          echo "===== DOWNLOAD LIVE555 ====="
+
+          curl -fSL \
+            --connect-timeout 30 \
+            --retry 3 \
+            --retry-all-errors \
+            -o "$WORK/live.tar.gz" \
+            https://download.videolan.org/pub/contrib/live555/live.2020.01.19.tar.gz
+
+          tar -xzf "$WORK/live.tar.gz" -C "$WORK"
+          test -d "$WORK/live/liveMedia"
+
+          echo "===== SEARCH COMPATIBLE REVISION ====="
+
           REV=""
 
-          for COMMIT in $(git log --format=%H -- "$INIT"); do
-            if git show "$COMMIT:$INIT" 2>/dev/null \
-              | grep -Fq 'live.2020.01.19.tar.gz'; then
-              REV="$COMMIT"
-              break
+          git log --all --full-history \
+            --format=%H -- "$BASE" > "$WORK/commits"
+
+          git log --all --full-history \
+            --before=2023-01-19 \
+            --format=%H -- "$BASE" > "$WORK/older"
+
+          try_revision() {
+            local commit="$1"
+            local candidate="$WORK/candidate"
+            local src="$candidate/$BASE"
+
+            rm -rf "$candidate"
+            mkdir -p "$candidate"
+
+            if ! git archive "$commit" "$BASE" \
+              | tar -x -C "$candidate"; then
+              return 1
             fi
-          done
+
+            test -f "$src/rRTSPServer.patch" || return 1
+            test -f "$src/Makefile.rRTSPServer" || return 1
+            test -d "$src/include" || return 1
+            test -d "$src/src" || return 1
+
+            cp -a "$WORK/live" "$src/live"
+            cp -a "$WORK/live" "$src/live.ori"
+
+            if (
+              cd "$src"
+              patch --dry-run --batch --forward \
+                --fuzz=0 -p0 < rRTSPServer.patch
+            ) > "$WORK/patch-test.log" 2>&1; then
+              REV="$commit"
+              return 0
+            fi
+
+            return 1
+          }
+
+          while read -r COMMIT; do
+            CONTENT=$(git show "$COMMIT:$INIT" \
+              2>/dev/null || true)
+
+            if [[ "$CONTENT" == *2020.01.19* ]]; then
+              if try_revision "$COMMIT"; then
+                break
+              fi
+            fi
+          done < "$WORK/commits"
 
           if [ -z "$REV" ]; then
-            echo "Compatible LIVE555 revision not found"
+            echo "Trying historical patches"
+
+            while read -r COMMIT; do
+              if try_revision "$COMMIT"; then
+                break
+              fi
+            done < "$WORK/older"
+          fi
+
+          if [ -z "$REV" ]; then
+            echo "ERROR: No compatible patch found"
+            test ! -f "$WORK/patch-test.log" \
+              || cat "$WORK/patch-test.log"
             exit 1
           fi
 
+          echo "===== SELECTED REVISION ====="
+          echo "$REV"
+
           git checkout --detach "$REV"
-          git rev-parse HEAD
 
-          cd src/rRTSPServer
+          cp -a "$WORK/live" "$BASE/live"
+          cp -a "$WORK/live" "$BASE/live.ori"
 
-          curl -fsSL \
-            --connect-timeout 30 \
-            --retry 3 \
-            -o live.tar.gz \
-            https://download.videolan.org/testing/contrib/live555/live555_2020.01.19.orig.tar.gz
+          cd "$BASE"
 
-          tar -xzf live.tar.gz
+          patch --batch --forward \
+            --fuzz=0 -p0 < rRTSPServer.patch
 
-          test -d live/liveMedia
+          echo "===== LIVE555 READY ====="
 
-          cp -a live live.ori
-
-          patch --batch -p0 < rRTSPServer.patch
 
       - name: Build RTSP server (ARMv6)
         run: |
