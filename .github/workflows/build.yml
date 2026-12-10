@@ -87,6 +87,7 @@ jobs:
           retention-days: 30
 
 
+
       - name: Prepare LIVE555 source
         shell: bash
         run: |
@@ -94,17 +95,17 @@ jobs:
 
           mkdir -p analysis
 
-          git clone --no-single-branch \
+          echo "===== DOWNLOAD RTSP SOURCES ====="
+
+          git clone --depth 1 --branch 0.4.1 \
             https://github.com/alienatedsec/yi-hack-v5.git \
             analysis/upstream-yi-hack-v5
 
-          cd analysis/upstream-yi-hack-v5
-          git fetch --all --tags
+          BASE=analysis/upstream-yi-hack-v5/src/rRTSPServer
 
-          BASE=src/rRTSPServer
-          INIT="$BASE/init.rRTSPServer"
-
-          WORK=$(mktemp -d)
+          test -f "$BASE/Makefile.rRTSPServer"
+          test -d "$BASE/include"
+          test -d "$BASE/src"
 
           echo "===== DOWNLOAD LIVE555 ====="
 
@@ -112,98 +113,35 @@ jobs:
             --connect-timeout 30 \
             --retry 3 \
             --retry-all-errors \
-            -o "$WORK/live.tar.gz" \
+            -o /tmp/live555.tar.gz \
             https://download.videolan.org/pub/contrib/live555/live.2020.01.19.tar.gz
 
-          tar -xzf "$WORK/live.tar.gz" -C "$WORK"
-          test -d "$WORK/live/liveMedia"
+          tar -xzf /tmp/live555.tar.gz -C "$BASE"
 
-          echo "===== SEARCH COMPATIBLE REVISION ====="
+          test -d "$BASE/live/liveMedia"
 
-          REV=""
+          chmod -R u+rwX "$BASE/live"
+          chmod +x "$BASE/live/genMakefiles"
 
-          git log --all --full-history \
-            --format=%H -- "$BASE" > "$WORK/commits"
+          echo "===== VERIFY FULLHAN PATCHES ====="
 
-          git log --all --full-history \
-            --before=2023-01-19 \
-            --format=%H -- "$BASE" > "$WORK/older"
-
-          try_revision() {
-            local commit="$1"
-            local candidate="$WORK/candidate"
-            local src="$candidate/$BASE"
-
-            rm -rf "$candidate"
-            mkdir -p "$candidate"
-
-            if ! git archive "$commit" "$BASE" \
-              | tar -x -C "$candidate"; then
-              return 1
-            fi
-
-            test -f "$src/rRTSPServer.patch" || return 1
-            test -f "$src/Makefile.rRTSPServer" || return 1
-            test -d "$src/include" || return 1
-            test -d "$src/src" || return 1
-
-            cp -a "$WORK/live" "$src/live"
-            cp -a "$WORK/live" "$src/live.ori"
-
-            if (
-              cd "$src"
-              patch --dry-run --batch --forward \
-                --fuzz=0 -p0 < rRTSPServer.patch
-            ) > "$WORK/patch-test.log" 2>&1; then
-              REV="$commit"
-              return 0
-            fi
-
-            return 1
-          }
-
-          while read -r COMMIT; do
-            CONTENT=$(git show "$COMMIT:$INIT" \
-              2>/dev/null || true)
-
-            if [[ "$CONTENT" == *2020.01.19* ]]; then
-              if try_revision "$COMMIT"; then
-                break
-              fi
-            fi
-          done < "$WORK/commits"
-
-          if [ -z "$REV" ]; then
-            echo "Trying historical patches"
-
-            while read -r COMMIT; do
-              if try_revision "$COMMIT"; then
-                break
-              fi
-            done < "$WORK/older"
-          fi
-
-          if [ -z "$REV" ]; then
-            echo "ERROR: No compatible patch found"
-            test ! -f "$WORK/patch-test.log" \
-              || cat "$WORK/patch-test.log"
-            exit 1
-          fi
-
-          echo "===== SELECTED REVISION ====="
-          echo "$REV"
-
-          git checkout --detach "$REV"
-
-          cp -a "$WORK/live" "$BASE/live"
-          cp -a "$WORK/live" "$BASE/live.ori"
-
-          cd "$BASE"
-
-          patch --batch --forward \
-            --fuzz=0 -p0 < rRTSPServer.patch
+          for f in \
+            H264VideoFifoServerMediaSubsession.hh \
+            H264VideoFifoServerMediaSubsession.cpp \
+            ADTSAudioStreamDiscreteFramer.hh \
+            ADTSAudioStreamDiscreteFramer.cpp \
+            ByteStreamFifoSource.hh \
+            ByteStreamFifoSource.cpp \
+            RTPInterface.cpp \
+            MultiFramedRTPSink.cpp \
+            H264or5VideoStreamFramer.cpp; do
+            test -s "tools/vendor/$f"
+            echo "OK: $f"
+          done
 
           echo "===== LIVE555 READY ====="
+          echo "Fullhan build script will apply its own fixes"
+
 
 
       - name: Build RTSP server (ARMv6)
