@@ -71,6 +71,9 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include <limits.h>
+#include <sys/file.h>
+#include <poll.h>
 
 #define BUFFER_FILE "/dev/shm/fshare_frame_buf"
 /* The mapping: 300-byte header + a 0x1B4000-byte record ring (the size
@@ -248,47 +251,36 @@ static int entry_wanted(uint32_t cursor, uint16_t filter, const rec_hdr *h)
     }
 }
 
-/* ---- fifo purger thread (from the v1 walk, unchanged) ----
- * Holds the read end open (a fifo writer with no reader gets EPIPE)
- * and trims an idle-full fifo to a fresh tail (g_purge_trim bytes) so
- * the next client does not get served minutes-old content. Must never
- * consume the head while the fifo is NOT full.
- *
- * The read fd comes from main, opened in the SAME thread before the
- * write end: the old "purger opens its own read end" order raced the
- * first audio write on this single-core box (the thread lost the
- * scheduling race and the write EPIPEd - three producer deaths in a
- * row live). arg is the fd, or -1 to open by name (probe fallback). */
+/* Idle-only purger. The RTSP reader takes the same inode flock before
+ * reading; a failed lock means DO NOT consume any bytes. Keep the fd
+ * open for startup and EPIPE protection. Never wait on the lock. */
 static void *fifo_purger_thread(void *arg)
 {
     int fd = (int)(long)arg;
-    uint8_t drain[65536];
-
-    if (fd < 0)
-        fd = open(g_fifo_name, O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "purger: open %s failed (%s)\n",
-                g_fifo_name, strerror(errno));
-        return NULL;
-    }
-    fprintf(stderr, "purger: holding %s read end\n", g_fifo_name);
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    while (1) {
+    uint8_t drain[4096];
+    fprintf(stderr, "T2 purger: idle-only lock %s\n", g_fifo_name);
+    while (!stop_flag) {
         int n = 0;
-        if (ioctl(fd, FIONREAD, &n) == 0 && n > (int)g_purge_trim) {
-            while (n > (int)g_purge_trim) {
-                size_t want = (size_t)n - g_purge_trim;
-                ssize_t r;
-                if (want > sizeof(drain))
-                    want = sizeof(drain);
-                r = read(fd, drain, want);
-                if (r <= 0)
-                    break;
-                n -= (int)r;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            if (ioctl(fd, FIONREAD, &n) == 0) {
+                /* Audio idle: no history needed. Video: preserve tail. */
+                size_t keep = audio_mode ? 0 : g_purge_trim;
+                unsigned budget = 65536;
+                while (n > (int)keep && budget) {
+                    size_t want = (size_t)n - keep;
+                    if (want > sizeof drain) want = sizeof drain;
+                    if (want > budget) want = budget;
+                    ssize_t r = read(fd, drain, want);
+                    if (r <= 0) break;
+                    n -= (int)r;
+                    budget -= (unsigned)r;
+                }
             }
+            flock(fd, LOCK_UN);
         }
-        usleep(250 * 1000);
+        usleep(250000);
     }
+    close(fd);
     return NULL;
 }
 
@@ -501,35 +493,55 @@ static size_t build_sps(uint8_t *out, const struct sps_info *si)
 }
 
 /* ---- fifo writes ---- */
-/* whole-or-drop: a P slice never blocks the reader; on a full fifo it
- * is dropped (the purger keeps the tail fresh for the next join). */
+/* Audio <= PIPE_BUF: atomic write or drop, never split. */
 static int write_whole_fd(int fd, const void *p, size_t n)
 {
-    ssize_t w = write(fd, p, n);
-    if (w < 0)
-        return (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : -2;
-    if ((size_t)w != n)
-        return -1;
-    return 0;
+    ssize_t w;
+    do { w = write(fd, p, n); } while (w < 0 && errno == EINTR && !stop_flag);
+    if (w < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : -2;
+    return (size_t)w == n ? 0 : -1;
 }
 
-/* wait-for-space: chain NALs (SPS/PPS/IDR) must arrive whole - a
- * dropped SPS breaks every client join. */
-static int write_all_fd_wait(int fd, const void *p, size_t n)
+static int64_t tick_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Video: once a partial write occurs, complete the same NAL within a
+ * bounded deadline. Never pretend the partial prefix can be undone.
+ * On timeout the caller closes the GOP gate until a fresh SPS/PPS/IDR. */
+static int write_video_fd(int fd, const void *p, size_t n, int chain)
 {
     size_t off = 0;
-    while (off < n) {
-        ssize_t w = write(fd, (const uint8_t *)p + off, n - off);
-        if (w < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(10 * 1000);
-                continue;
-            }
-            return -2;
-        }
-        off += (size_t)w;
+    int64_t start = tick_ms();
+    if (start < 0) return -2;
+    if (!chain && n > PIPE_BUF) {
+        int used = 0;
+        if (ioctl(fd, FIONREAD, &used) == 0 && used >= 0 &&
+            ((size_t)used >= g_pipe_size || n > g_pipe_size - (size_t)used))
+            return -1;
     }
-    return 0;
+    while (off < n && !stop_flag) {
+        ssize_t w = write(fd, (const uint8_t *)p + off, n - off);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            return -2;
+        if (off == n) return 0;
+        if (!chain && !off) return -1;
+        int64_t now = tick_ms();
+        if (now < start || now - start >= 500) break;
+        struct pollfd f = {fd, POLLOUT, 0};
+        int wait = (int)(500 - (now - start));
+        if (wait > 20) wait = 20;
+        if (poll(&f, 1, wait) < 0 && errno != EINTR) return -2;
+        if (f.revents & (POLLERR | POLLHUP | POLLNVAL)) return -2;
+    }
+    static unsigned timeouts;
+    if (++timeouts == 1 || timeouts % 32 == 0)
+        fprintf(stderr, "T2 video FIFO timeout: %zu/%zu total=%u\n", off, n, timeouts);
+    return -1;
 }
 
 /* ---- chain state (join quality) ----
@@ -612,9 +624,10 @@ static int emit_record(const uint8_t *p, uint32_t len, uint16_t type)
                             si.crop[0], si.crop[1], si.crop[2], si.crop[3]);
                 /* emit SC + the synthesized SPS (chain write) */
                 if (out_fd >= 0) {
-                    r = write_all_fd_wait(out_fd, p + s, 4);
-                    if (r == 0)
-                        r = write_all_fd_wait(out_fd, spsbuf, sl);
+                    uint8_t full_sps[NAL_BUF_MAX + 4];
+                    memcpy(full_sps, p + s, 4);
+                    memcpy(full_sps + 4, spsbuf, sl);
+                    r = write_video_fd(out_fd, full_sps, sl + 4, 1);
                 } else {
                     r = (fwrite(p + s, 1, 4, out) == 4 &&
                          fwrite(spsbuf, 1, sl, out) == sl) ? 0 : -2;
@@ -624,6 +637,10 @@ static int emit_record(const uint8_t *p, uint32_t len, uint16_t type)
                 if (r == 0) {
                     g_nals++;
                     g_bytes += 4 + sl;
+                } else {
+                    stage = chain_open = 0;
+                    ++g_drops;
+                    if (r == -2) return r;
                 }
                 i = e;
                 continue;
@@ -703,8 +720,7 @@ static int emit_record(const uint8_t *p, uint32_t len, uint16_t type)
         /* chain NALs (SPS/PPS/IDR) must arrive whole; P slices are
          * whole-or-drop so a stalled client never blocks the reader */
         if (out_fd >= 0) {
-            r = chain_nal ? write_all_fd_wait(out_fd, p + s, e - s)
-                          : write_whole_fd(out_fd, p + s, e - s);
+            r = write_video_fd(out_fd, p + s, e - s, chain_nal);
         } else {
             r = (fwrite(p + s, 1, e - s, out) == (size_t)(e - s)) ? 0 : -2;
             if (out)
@@ -714,6 +730,7 @@ static int emit_record(const uint8_t *p, uint32_t len, uint16_t type)
             g_nals++;
             g_bytes += e - s;
         } else if (r == -1) {
+            stage = chain_open = 0;
             g_drops++;
         } else if (r == -2) {
             return r;
@@ -728,12 +745,34 @@ static int emit_record(const uint8_t *p, uint32_t len, uint16_t type)
  * record payload is already one complete ADTS frame (verified on the
  * snapshots: ff f9 sync, frame_length == record len) - pass it
  * through whole, whole-or-drop like a P slice. */
+static int valid_adts_record(const uint8_t *p, size_t len)
+{
+    if (len < 7 || p[0] != 0xff || (p[1] & 0xf6) != 0xf0)
+        return 0;
+    unsigned header = (p[1] & 1) ? 7 : 9;
+    unsigned sample_index = (p[2] >> 2) & 0x0f;
+    unsigned frame_len = ((p[3] & 3u) << 11) | (p[4] << 3) | (p[5] >> 5);
+    return sample_index < 13 && (p[2]>>6) != 3 && !(p[6]&3) && len > header && frame_len == len;
+}
+
 static int emit_delivered(const uint8_t *p, uint32_t len, uint16_t type)
 {
     int r;
 
     if (!audio_mode)
         return emit_record(p, len, type);
+    /* Reject malformed or non-atomic AAC records before the FIFO.
+     * Rate-limit error logs (first occurrence and every 256 drops).
+     * This does not fix competing reads by the purger. */
+    if (!valid_adts_record(p, len) || (out_fd >= 0 && len > PIPE_BUF)) {
+        static unsigned invalid_count;
+        ++invalid_count;
+        ++g_drops;
+        if (invalid_count == 1 || invalid_count % 256 == 0)
+            fprintf(stderr, "AAC invalid/non-atomic ADTS: len=%u total=%u\n",
+                    len, invalid_count);
+        return -1;
+    }
     if (out_fd >= 0) {
         r = write_whole_fd(out_fd, p, len);
     } else {
@@ -750,6 +789,21 @@ static int emit_delivered(const uint8_t *p, uint32_t len, uint16_t type)
     return r;
 }
 
+/* 0 is reserved for a failed/uninitialized clock read. Never fall back
+ * to wall time: this camera synchronizes its RTC after startup. */
+static uint64_t monotonic_tick(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0)
+        return 0;
+    return (uint64_t)ts.tv_sec + 1;
+}
+
+static int stall_elapsed(uint64_t now, uint64_t then)
+{
+    return now && then && now >= then && now - then >= STALL_SECS;
+}
+
 /* ---- the reader loop (§5.4, lock-free) ----
  * Poll slot[K].pending on a short timer (the notify semaphore is
  * deliberately skipped); while pending, walk the ring from the
@@ -764,10 +818,10 @@ static void reader_loop(void)
     static uint8_t *payload;
     static uint32_t cur_len;
     static uint16_t cur_type;
-    time_t next_log = 0;
+    uint64_t next_log = 0;
     unsigned budget = 256;             /* -n one-shot budget */
     /* Stall watchdog state: "ring flowing but nothing consumed" */
-    time_t last_emit = 0;
+    uint64_t last_emit = 0;
     uint32_t last_valid = 0;
     int stall_anchors = 0;
 
@@ -845,8 +899,8 @@ static void reader_loop(void)
         }
 
         if (f2f_agelog()) {
-            time_t t = time(NULL);
-            if (t >= next_log) {
+            uint64_t t = monotonic_tick();
+            if (t && t >= next_log) {
                 fprintf(stderr,
                         "age: nals=%u bytes=%u drops=%u cursor=%u seq=%u "
                         "valid=%u\n",
@@ -867,16 +921,17 @@ static void reader_loop(void)
         if (last_emit) {
             uint32_t v = hdr_u32(HDR_VALID);
             if (v != last_valid) {
-                if (time(NULL) - last_emit >= STALL_SECS) {
+                uint64_t now = monotonic_tick();
+                if (stall_elapsed(now, last_emit)) {
                     fprintf(stderr,
                             "stall: %ld s without consuming a record while "
                             "the ring flows (valid %u -> %u, seq %u) - "
                             "re-anchoring\n",
-                            (long)(time(NULL) - last_emit), last_valid, v,
+                            (long)(now - last_emit), last_valid, v,
                             hdr_u32(HDR_SEQ));
                     slot_cursor = hdr_u32(HDR_SEQ);
                     slot_wr_u32(SLOT_OFF(slot_k) + 8, slot_cursor);
-                    last_emit = time(NULL);
+                    last_emit = monotonic_tick();
                     if (++stall_anchors >= MAX_STALL_REANCHOR) {
                         fprintf(stderr,
                                 "stall: no records after %d re-anchors - "
@@ -891,7 +946,7 @@ static void reader_loop(void)
         }
 
         if (got) {
-            last_emit = time(NULL);
+            last_emit = monotonic_tick();
             stall_anchors = 0;
         }
 
@@ -910,8 +965,11 @@ static void reader_loop(void)
                 fprintf(stderr, "fifo: reopen after %s\n", strerror(errno));
                 close(out_fd);
                 out_fd = open(g_fifo_name, O_WRONLY | O_NONBLOCK);
-                if (out_fd < 0)
+                if (out_fd < 0) {
                     perror("reopen");
+                    return;
+                }
+                stage = chain_open = 0;
             } else {
                 perror("write");
                 return;
@@ -1105,31 +1163,17 @@ int main(int argc, char **argv)
         }
         {
             int pf = open(fifo_name, O_RDONLY | O_NONBLOCK);
-            if (pf >= 0) {
-                int ps = fcntl(pf, F_SETPIPE_SZ, 1024 * 1024);
-                fprintf(stderr, "pipe probe: set 1MB -> %d (%s)\n",
-                        ps, ps != 0 ? strerror(errno) : "ok");
-                out_fd = open(fifo_name, O_WRONLY);
-                if (out_fd < 0) {
-                    perror(fifo_name);
-                    close(pf);
-                    return 1;
-                }
-                /* hand pf to the purger instead of closing it: a
-                 * reader now exists BEFORE the first write, so the
-                 * write end can never EPIPE */
-                pthread_create(&unlock_thread, NULL, fifo_purger_thread,
-                               (void *)(long)pf);
-            } else {
-                fprintf(stderr, "pipe probe: open failed (%s)\n",
-                        strerror(errno));
-                out_fd = open(fifo_name, O_WRONLY);
-                if (out_fd < 0) {
-                    perror(fifo_name);
-                    return 1;
-                }
-                pthread_create(&unlock_thread, NULL, fifo_purger_thread,
-                               (void *)(long)-1);
+            if (pf < 0) { perror("T2 FIFO reader"); return 1; }
+            /* Fail closed if this kernel/filesystem cannot coordinate FIFO readers. */
+            if (flock(pf, LOCK_EX | LOCK_NB) == 0) flock(pf, LOCK_UN);
+            else if (errno != EWOULDBLOCK && errno != EAGAIN) { perror("T2 FIFO flock"); close(pf); return 1; }
+            int target = audio_mode ? 65536 : 1024 * 1024;
+            int ps = fcntl(pf, F_SETPIPE_SZ, target);
+            fprintf(stderr, "T2 pipe size request=%d actual=%d\n", target, ps);
+            out_fd = open(fifo_name, O_WRONLY | O_NONBLOCK);
+            if (out_fd < 0) { perror(fifo_name); close(pf); return 1; }
+            if (pthread_create(&unlock_thread, NULL, fifo_purger_thread, (void *)(long)pf)) {
+                fprintf(stderr, "T2 purger thread failed\n"); close(pf); close(out_fd); return 1;
             }
         }
         fcntl(out_fd, F_SETFL, fcntl(out_fd, F_GETFL, 0) | O_NONBLOCK);

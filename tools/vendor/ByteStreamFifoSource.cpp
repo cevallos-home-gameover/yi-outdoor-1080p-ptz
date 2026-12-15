@@ -28,6 +28,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 
 ////////// ByteStreamFifoSource //////////
 
@@ -40,6 +41,17 @@ ByteStreamFifoSource::createNew(UsageEnvironment& env, char const* fileName,
     int flags;
     FILE* fid = OpenInputFile(env, fileName);
     if (fid == NULL) return NULL;
+    int locked = -1;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        locked = flock(fileno(fid), LOCK_EX | LOCK_NB);
+        if (locked == 0 || (errno != EWOULDBLOCK && errno != EAGAIN)) break;
+        usleep(1000);
+    }
+    if (locked != 0) {
+        env.setResultMsg("T2 video FIFO reader busy");
+        fclose(fid);
+        return NULL;
+    }
 
     // Grow the fifo to 1 MB (kernel default 64 KB): a complete
     // SPS+PPS+IDR chain must FIT WHOLE. At the IR-noise bitrate the
@@ -129,7 +141,7 @@ ByteStreamFifoSource::createNew(UsageEnvironment& env, char const* fileName,
             memcpy(newSource->fPendingData, drained + keep, total - keep);
             newSource->fPendingLen = total - keep;
             newSource->fPendingOff = 0;
-            if (debug & 4)
+            if ((debug & 4) && total - keep >= 6)
                 fprintf(stderr, "fifo drain: kept %u bytes from 0x%x (%s), head:"
                         " %02x %02x %02x %02x %02x %02x\n",
                         total - keep, keep,
@@ -254,6 +266,9 @@ void ByteStreamFifoSource::doReadFromFile() {
         if (fFrameSize > fMaxSize) fFrameSize = fMaxSize;
         memcpy(fTo, fPendingData + fPendingOff, fFrameSize);
         fPendingOff += fFrameSize;
+        if (fPendingOff == fPendingLen) {
+            delete[] fPendingData; fPendingData = NULL; fPendingOff = fPendingLen = 0;
+        }
     } else {
         // Try to read as many bytes as will fit in the buffer provided (or "fPreferredFrameSize" if less)
         if (fLimitNumBytesToStream && fNumBytesToStream < (u_int64_t)fMaxSize) {
