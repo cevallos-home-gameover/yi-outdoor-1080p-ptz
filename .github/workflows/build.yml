@@ -1,9 +1,8 @@
-
-name: build-armv6
+name: Fullhan-T2-multimedia-candidato
 
 on:
   push:
-  pull_request:
+    branches: ['fullhan-t2-multimedia']
   workflow_dispatch:
 
 permissions:
@@ -12,232 +11,76 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v5
-
-      - name: Install build dependencies
+      - name: Native regression tests
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            binutils-arm-linux-gnueabihf \
-            build-essential patch
-
+          sudo apt-get install -y -qq binutils-arm-linux-gnueabihf build-essential patch
+          bash tests/t2/run.sh
       - name: Cache ARMv6 toolchain
         id: tc-cache
         uses: actions/cache@v5
         with:
           path: ~/musl-tc
           key: muslcc-github-arm-linux-musleabi-v2
-
-      - name: Fetch the ARMv6 toolchain
+      - name: Fetch exact ARMv6 toolchain
         if: steps.tc-cache.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p ~/musl-tc
-
-          curl -fsSL \
-            --connect-timeout 30 \
-            --retry 3 \
-            --retry-all-errors \
+          curl -fsSL --connect-timeout 30 --retry 3 --retry-all-errors \
             -o /tmp/tc.tgz \
             https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/arm-linux-musleabi-cross.tgz
-
-          echo "d70c607101fee5330083463feacf5992892a85b826d1626094500e0c37ec7d25  /tmp/tc.tgz" | sha256sum -c -
-
+          echo 'd70c607101fee5330083463feacf5992892a85b826d1626094500e0c37ec7d25  /tmp/tc.tgz' | sha256sum -c -
           tar -xzf /tmp/tc.tgz -C ~/musl-tc
-
-      - name: Verify compiler
-        run: |
-          ~/musl-tc/arm-linux-musleabi-cross/bin/arm-linux-musleabi-gcc --version
-
-      - name: Build the camera tools (ARMv6-clean)
-        run: |
-          for t in fshare2fifo ptz onvif cpldio \
-                   ringcapture slotprobe endprobe \
-                   scanprobe captimeline; do
-            bash tools/build-armv6.sh "$t"
-          done
-
-      - name: Stage the built binaries
-        run: |
-          mkdir -p dist
-
-          cp src/fshare2fifo/fshare2fifo \
-             src/fshare2fifo/f2f_audio dist/
-
-          cp src/ptz/ptz \
-             src/onvif/onvif \
-             src/cpldio/cpldio dist/
-
-          cp src/ring-capture/ring-capture \
-             src/ring-capture/slotprobe \
-             src/ring-capture/endprobe \
-             src/ring-capture/scanprobe \
-             src/ring-capture/cap-timeline dist/
-
-          cp deploy/hack/www/cgi-bin/ptz.cgi dist/
-
-          ls -la dist/
-
-      - name: Upload camera tools
-        uses: actions/upload-artifact@v5
-        with:
-          name: camera-tools-armv6
-          path: dist/
-          retention-days: 30
-
-
-
-      - name: Prepare LIVE555 source
-        shell: bash
+      - name: Verify compiler and prepare pinned RTSP sources
         run: |
           set -euo pipefail
-
+          ~/musl-tc/arm-linux-musleabi-cross/bin/arm-linux-musleabi-gcc --version
           mkdir -p analysis
-
-          echo "===== DOWNLOAD RTSP SOURCES ====="
-
-          git clone --depth 1 --branch 0.4.1 \
-            https://github.com/alienatedsec/yi-hack-v5.git \
-            analysis/upstream-yi-hack-v5
-
+          git clone --depth 1 --branch 0.4.1 https://github.com/alienatedsec/yi-hack-v5.git analysis/upstream-yi-hack-v5
+          test "$(git -C analysis/upstream-yi-hack-v5 rev-parse HEAD)" = af4be94b7a00520725764de0cbe7991de57590a1
           BASE=analysis/upstream-yi-hack-v5/src/rRTSPServer
-
           test -f "$BASE/Makefile.rRTSPServer"
-          test -d "$BASE/include"
-          test -d "$BASE/src"
-
-          echo "===== DOWNLOAD LIVE555 ====="
-
-          curl -fSL \
-            --connect-timeout 30 \
-            --retry 3 \
-            --retry-all-errors \
-            -o /tmp/live555.tar.gz \
-            https://download.videolan.org/pub/contrib/live555/live.2020.01.19.tar.gz
-
+          curl -fsSL --connect-timeout 30 --retry 3 --retry-all-errors \
+            -o /tmp/live555.tar.gz https://download.videolan.org/pub/contrib/live555/live.2020.01.19.tar.gz
+          echo '582ab7b2a4e62fb4469ef9eea69bc3bab15939b9de0a06b3fcf6f0d6419f796f  /tmp/live555.tar.gz' | sha256sum -c -
           tar -xzf /tmp/live555.tar.gz -C "$BASE"
-
-          test -d "$BASE/live/liveMedia"
-
           chmod -R u+rwX "$BASE/live"
           chmod +x "$BASE/live/genMakefiles"
-
-          echo "===== VERIFY FULLHAN PATCHES ====="
-
-          for f in \
-            H264VideoFifoServerMediaSubsession.hh \
-            H264VideoFifoServerMediaSubsession.cpp \
-            ADTSAudioStreamDiscreteFramer.hh \
-            ADTSAudioStreamDiscreteFramer.cpp \
-            ByteStreamFifoSource.hh \
-            ByteStreamFifoSource.cpp \
-            RTPInterface.cpp \
-            MultiFramedRTPSink.cpp \
-            H264or5VideoStreamFramer.cpp; do
-            test -s "tools/vendor/$f"
-            echo "OK: $f"
-          done
-
-          echo "===== LIVE555 READY ====="
-          echo "Fullhan build script will apply its own fixes"
-
-
-
-      - name: Build RTSP server (ARMv6)
+      - name: Build only T2 multimedia ARMv6
         run: |
+          bash tools/build-armv6.sh fshare2fifo
           bash tools/build-armv6.sh rtspserver
-
-      - name: Prepare RTSP V3.0 binaries
-        run: |
-          mkdir -p rtsp-v3/hack/bin
-
-          cp src/fshare2fifo/fshare2fifo \
-             src/fshare2fifo/f2f_audio \
-             rtsp-v3/hack/bin/
-
-          cp analysis/upstream-yi-hack-v5/src/rRTSPServer/live/rRTSPServer \
-             rtsp-v3/hack/bin/
-
-          file rtsp-v3/hack/bin/*
-          ls -lh rtsp-v3/hack/bin/
-
-          cd rtsp-v3
-          sha256sum hack/bin/* > SHA256SUMS.txt
-
-      - name: Upload RTSP V3.0 binaries
-        uses: actions/upload-artifact@v5
-        with:
-          name: Fullhan-RTSP-V3.0
-          path: rtsp-v3/
-          retention-days: 30
-      - name: Export Fullhan multimedia sources
-        shell: bash
+      - name: Stage and verify candidate binaries
         run: |
           set -euo pipefail
-
-          BASE=analysis/upstream-yi-hack-v5/src/rRTSPServer
-
-          mkdir -p fullhan-sources
-
-          echo "===== EXPORT ORIGINAL PROJECT ====="
-
-          git archive \
-            --format=zip \
-            --output=fullhan-sources/project-source.zip \
-            HEAD
-
-          echo "===== EXPORT EFFECTIVE RTSP SOURCES ====="
-
-          tar \
-            --exclude='*.o' \
-            --exclude='*.a' \
-            --exclude='./live/rRTSPServer' \
-            -czf fullhan-sources/rtsp-live555-source.tar.gz \
-            -C "$BASE" .
-
-          echo "===== SAVE BUILD INFORMATION ====="
-
+          mkdir -p dist-t2/hack/bin
+          cp src/fshare2fifo/fshare2fifo src/fshare2fifo/f2f_audio dist-t2/hack/bin/
+          cp analysis/upstream-yi-hack-v5/src/rRTSPServer/live/rRTSPServer dist-t2/hack/bin/
+          cmp dist-t2/hack/bin/fshare2fifo dist-t2/hack/bin/f2f_audio
+          for b in dist-t2/hack/bin/*; do
+            file "$b"
+            readelf -h "$b" | grep -E 'Class:|Machine:|Flags:'
+            readelf -h "$b" | grep -q 'Machine:.*ARM'
+            readelf -h "$b" | grep -q 'Class:.*ELF32'
+            if readelf -l "$b" | grep -q INTERP; then echo "Unexpected dynamic interpreter: $b"; exit 1; fi
+          done
           {
-            echo "FULLHAN MULTIMEDIA BUILD"
-            echo
-            echo "PROJECT COMMIT:"
+            echo 'CANDIDATO T2 - NO INSTALAR DIRECTAMENTE'
             git rev-parse HEAD
-
-            echo
-            echo "YI-HACK-V5 COMMIT:"
             git -C analysis/upstream-yi-hack-v5 rev-parse HEAD
-
-            echo
-            echo "LIVE555 SOURCE SHA256:"
             sha256sum /tmp/live555.tar.gz
-
-            echo
-            echo "COMPILER:"
             ~/musl-tc/arm-linux-musleabi-cross/bin/arm-linux-musleabi-gcc --version
-
-            echo
-            echo "BINARY SHA256:"
-            sha256sum rtsp-v3/hack/bin/*
-
-          } > fullhan-sources/BUILD_INFO.txt
-
-          cp .github/workflows/build.yml \
-             fullhan-sources/build.yml
-
-          cd fullhan-sources
-
-          sha256sum \
-            project-source.zip \
-            rtsp-live555-source.tar.gz \
-            BUILD_INFO.txt \
-            build.yml > SHA256SUMS.txt
-
-          ls -lh
-
-      - name: Upload Fullhan multimedia sources
+            file dist-t2/hack/bin/*
+          } > dist-t2/BUILD_INFO.txt
+          cd dist-t2
+          sha256sum hack/bin/* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload T2 multimedia candidate
         uses: actions/upload-artifact@v5
         with:
-          name: Fullhan-Multimedia-Sources
-          path: fullhan-sources/
+          name: Fullhan-T2-Multimedia-ARMv6-Candidato
+          path: dist-t2/
           retention-days: 30
