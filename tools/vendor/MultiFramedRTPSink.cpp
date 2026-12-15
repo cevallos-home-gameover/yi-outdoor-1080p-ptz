@@ -410,19 +410,9 @@ void MultiFramedRTPSink::sendPacketIfNecessary() {
     // We're done:
     onSourceClosure();
   } else {
-    // We have more frames left to send.  Figure out when the next frame
-    // is due to start playing, then make sure that we wait this long before
-    // sending the next packet.
-    struct timeval timeNow;
-    gettimeofday(&timeNow, NULL);
-    int secsDiff = fNextSendTime.tv_sec - timeNow.tv_sec;
-    int64_t uSecondsToGo = secsDiff*1000000 + (fNextSendTime.tv_usec - timeNow.tv_usec);
-    if (uSecondsToGo < 0 || secsDiff < 0) { // sanity check: Make sure that the time-to-delay is non-negative:
-      uSecondsToGo = 0;
-    }
-
-    // Delay this amount of time:
-    nextTask() = envir().taskScheduler().scheduleDelayedTask(uSecondsToGo, (TaskFunc*)sendNext, this);
+    // Fullhan live FIFOs pace the stream themselves. Do not use a wall
+    // clock delay here: RTC/NTP can step backwards after startup.
+    nextTask() = envir().taskScheduler().scheduleDelayedTask(0, (TaskFunc*)sendNext, this);
   }
 }
 
