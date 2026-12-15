@@ -25,6 +25,12 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include <stdio.h>
 #include <stdlib.h>
 #include <poll.h>
+#include <errno.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 
 ////////// Helper Functions - Definition //////////
 
@@ -69,12 +75,17 @@ public:
   RTPInterface* lookupRTPInterface(unsigned char streamChannelId);
   void deregisterRTPInterface(unsigned char streamChannelId);
 
+  // Fullhan T3.2: invalidate the entire interleaved TCP connection, not one track.
+  Boolean writeFailed() const { return fWriteFailed; }
+  void failWrite();
+
   void setServerRequestAlternativeByteHandler(ServerRequestAlternativeByteHandler* handler, void* clientData) {
     fServerRequestAlternativeByteHandler = handler;
     fServerRequestAlternativeByteHandlerClientData = clientData;
   }
 
 private:
+  static void finishFailedWrite(void* clientData);
   static void tcpReadHandler(SocketDescriptor*, int mask);
   Boolean tcpReadHandler1(int mask);
 
@@ -86,6 +97,8 @@ private:
   void* fServerRequestAlternativeByteHandlerClientData;
   u_int8_t fStreamChannelId, fSizeByte1;
   Boolean fReadErrorOccurred, fDeleteMyselfNext, fAreInReadHandlerLoop;
+  Boolean fWriteFailed;
+  TaskToken fWriteFailureTask;
   enum { AWAITING_DOLLAR, AWAITING_STREAM_CHANNEL_ID, AWAITING_SIZE1, AWAITING_SIZE2, AWAITING_PACKET_DATA } fTCPReadingState;
 };
 
@@ -327,112 +340,145 @@ void RTPInterface::stopNetworkReading() {
 
 ////////// Helper Functions - Implementation /////////
 
-Boolean RTPInterface::sendRTPorRTCPPacketOverTCP(u_int8_t* packet, unsigned packetSize,
-						 int socketNum, unsigned char streamChannelId) {
-#ifdef DEBUG_SEND
-  fprintf(stderr, "sendRTPorRTCPPacketOverTCP: %d bytes over channel %d (socket %d)\n",
-	  packetSize, streamChannelId, socketNum); fflush(stderr);
-#endif
-  // Send a RTP/RTCP packet over TCP, using the encoding defined in RFC 2326, section 10.12:
-  //     $<streamChannelId><packetSize><packet>
-  // (If the initial "send()" of '$<streamChannelId><packetSize>' succeeds, then we force
-  // the subsequent "send()" for the <packet> data to succeed, even if we have to do so with
-  // a blocking "send()".)
-  do {
-    u_int8_t framingHeader[4];
-    framingHeader[0] = '$';
-    framingHeader[1] = streamChannelId;
-    framingHeader[2] = (u_int8_t) ((packetSize&0xFF00)>>8);
-    framingHeader[3] = (u_int8_t) (packetSize&0xFF);
-    if (!sendDataOverTCP(socketNum, framingHeader, 4, False)) break;
-
-    if (!sendDataOverTCP(socketNum, packet, packetSize, True)) break;
-#ifdef DEBUG_SEND
-    fprintf(stderr, "sendRTPorRTCPPacketOverTCP: completed\n"); fflush(stderr);
-#endif
-
-    return True;
-  } while (0);
-
-#ifdef DEBUG_SEND
-  fprintf(stderr, "sendRTPorRTCPPacketOverTCP: failed! (errno %d)\n", envir().getErrno()); fflush(stderr);
-#endif
-  return False;
-}
-
+// Fullhan T3.2: one bounded deadline for an entire interleaved record.
 #ifndef RTPINTERFACE_BLOCKING_WRITE_TIMEOUT_MS
 #define RTPINTERFACE_BLOCKING_WRITE_TIMEOUT_MS 500
 #endif
 
-Boolean RTPInterface::sendDataOverTCP(int socketNum, u_int8_t const* data, unsigned dataSize, Boolean forceSendToSucceed) {
-  int sendResult = send(socketNum, (char const*)data, dataSize, 0/*flags*/);
-  if (sendResult < (int)dataSize) {
-    // The TCP send() failed - at least partially.
-
-    unsigned numBytesSentSoFar = sendResult < 0 ? 0 : (unsigned)sendResult;
-    if (numBytesSentSoFar > 0 || (forceSendToSucceed && envir().getErrno() == EAGAIN)) {
-      // Partial send: the TCP send buffer is full. A HEALTHY client
-      // drains it within milliseconds (this is the normal outcome of an
-      // unpaced send burst - the drain-kept chain alone is ~90 KB of
-      // packets back-to-back); a stalled client (paused player) never
-      // does. Upstream live555 retries with a blocking send +
-      // SO_SNDTIMEO, which wedges this single-threaded event loop
-      // whenever one client stops reading (measured: ~56 KB stuck in
-      // the tx_queue, the source unread, the fifo full, the producer
-      // blocked). Compromise: complete the packet with a bounded
-      // poll-writable wait. Healthy clients cost microseconds (writable
-      // almost immediately); a client that stays unwritable for the
-      // whole budget is genuinely stalled - drop its RTP stream (the
-      // interleaved framing is corrupt for it anyway) and keep serving
-      // everyone else.
-      struct timeval start, now;
-      gettimeofday(&start, NULL);
-      while (numBytesSentSoFar < dataSize) {
-        int sent = send(socketNum, (char const*)data + numBytesSentSoFar,
-                        dataSize - numBytesSentSoFar, 0);
-        if (sent > 0) { numBytesSentSoFar += (unsigned)sent; continue; }
-        if (sent < 0 && envir().getErrno() != EAGAIN) {
-          removeStreamSocket(socketNum, 0xFF);
-          return False;
-        }
-        gettimeofday(&now, NULL);
-        long elapsedUs = (long)(now.tv_sec - start.tv_sec)*1000000
-                       + (now.tv_usec - start.tv_usec);
-        long remainingUs = RTPINTERFACE_BLOCKING_WRITE_TIMEOUT_MS*1000L - elapsedUs;
-        if (remainingUs <= 0) {
-          if (getenv("RTSP_DROP_LOG") != NULL) {
-            fprintf(stderr, "sendDataOverTCP: client stalled (%u of %u bytes sent after %d ms); dropping client's RTP stream\n",
-                    numBytesSentSoFar, dataSize, RTPINTERFACE_BLOCKING_WRITE_TIMEOUT_MS);
-            fflush(stderr);
-          }
-          removeStreamSocket(socketNum, 0xFF);
-          return False;
-        }
-        struct pollfd pfd;
-        pfd.fd = socketNum; pfd.events = POLLOUT; pfd.revents = 0;
-        poll(&pfd, 1, (int)((remainingUs + 999)/1000));
-      }
-      return True;
-    } else if (sendResult < 0 && envir().getErrno() != EAGAIN) {
-      // Because the "send()" call failed, assume that the socket is now unusable, so stop
-      // using it (for both RTP and RTCP):
-      removeStreamSocket(socketNum, 0xFF);
-    }
-
-    return False;
-  }
-
-  return True;
+static int64_t tcpMonotonicUs() {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (int64_t)ts.tv_sec*1000000 + ts.tv_nsec/1000;
 }
+
+Boolean RTPInterface::sendRTPorRTCPPacketOverTCP(u_int8_t* packet, unsigned packetSize,
+                                                 int socketNum, unsigned char streamChannelId) {
+  SocketDescriptor* descriptor = lookupSocketDescriptor(envir(), socketNum, False);
+  if (descriptor != NULL && descriptor->writeFailed()) return False;
+
+  // RFC 2326 interleaving: header and payload are one logical record.
+  // Scatter/gather avoids allocating a second media buffer. Partial writes
+  // advance across the header AND payload; no other record is sent meanwhile.
+  u_int8_t header[4] = {'$', streamChannelId,
+                        (u_int8_t)(packetSize >> 8), (u_int8_t)packetSize};
+  struct iovec iov[2];
+  iov[0].iov_base = header; iov[0].iov_len = sizeof header;
+  iov[1].iov_base = packet; iov[1].iov_len = packetSize;
+  unsigned index = 0, sent = 0;
+  int error = 0, lastSendError = 0;
+  char const* reason = "sendmsg";
+  int64_t start = tcpMonotonicUs();
+  if (packetSize > 65535) { error = EMSGSIZE; reason = "invalid_interleaved_length"; }
+  else if (start < 0) { error = errno; reason = "clock_gettime"; }
+
+  while (error == 0 && index < 2) {
+    int64_t now = tcpMonotonicUs();
+    if (now < 0) { error = errno; reason = "clock_gettime"; break; }
+    int64_t remaining = (int64_t)RTPINTERFACE_BLOCKING_WRITE_TIMEOUT_MS*1000 - (now-start);
+    if (remaining <= 0) { error = ETIMEDOUT; reason = "write_deadline"; break; }
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov[index];
+    msg.msg_iovlen = 2-index;
+    // The target is Linux ARM. Do not let a blocking fd or SIGPIPE stop the server.
+    ssize_t n = sendmsg(socketNum, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += (unsigned)n;
+      size_t consumed = (size_t)n;
+      while (index < 2 && consumed >= iov[index].iov_len) {
+        consumed -= iov[index].iov_len;
+        ++index;
+      }
+      if (index < 2 && consumed != 0) {
+        iov[index].iov_base = (char*)iov[index].iov_base + consumed;
+        iov[index].iov_len -= consumed;
+      }
+      continue;
+    }
+    if (n == 0) { error = EPIPE; reason = "sendmsg_zero"; break; }
+    lastSendError = errno;
+    if (lastSendError == EINTR) continue;
+    if (lastSendError != EAGAIN && lastSendError != EWOULDBLOCK) {
+      error = lastSendError; break;
+    }
+    now = tcpMonotonicUs();
+    if (now < 0) { error = errno; reason = "clock_gettime"; break; }
+    remaining = (int64_t)RTPINTERFACE_BLOCKING_WRITE_TIMEOUT_MS*1000 - (now-start);
+    if (remaining <= 0) { error = ETIMEDOUT; reason = "write_deadline"; break; }
+    struct pollfd pfd;
+    pfd.fd = socketNum; pfd.events = POLLOUT; pfd.revents = 0;
+    int ready = poll(&pfd, 1, (int)((remaining+999)/1000));
+    if (ready == 0) { error = ETIMEDOUT; reason = "poll_timeout"; break; }
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      error = errno; reason = "poll_error"; break;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      error = 0;
+      socklen_t len = sizeof error;
+      if (getsockopt(socketNum, SOL_SOCKET, SO_ERROR, &error, &len) != 0) error = errno;
+      if (error == 0) error = (pfd.revents & POLLNVAL) ? EBADF : EPIPE;
+      reason = "poll_socket_error"; break;
+    }
+  }
+  if (error == 0 && index == 2) return True;
+
+  // Once even a single byte of a record has been transmitted, continuing on
+  // this socket after abandoning the remainder corrupts the TCP byte stream.
+  // Fail closed even at 0 bytes: a stalled connection must not become audio-only.
+  if (error == 0) error = EIO;
+  fprintf(stderr, "T3.2 RTP TCP FAIL pid=%ld socket=%d channel=%u sent=%u total=%u "
+                  "errno=%d (%s) last_send_errno=%d (%s) reason=%s action=shutdown_all_tracks\n",
+          (long)getpid(), socketNum, (unsigned)streamChannelId, sent, packetSize+4,
+          error, strerror(error), lastSendError, strerror(lastSendError), reason);
+  fflush(stderr);
+  if (descriptor != NULL) {
+    descriptor->failWrite();
+  } else {
+    // Defensive fallback: normal RTP/RTCP sockets have a registered descriptor.
+    // Do not close() an fd owned by another object.
+    shutdown(socketNum, SHUT_RDWR);
+  }
+  return False;
+}
+
+// The obsolete private sendDataOverTCP() declaration in the unmodified
+// LIVE555 header is intentionally unused. Both parts now use sendmsg above.
 
 SocketDescriptor::SocketDescriptor(UsageEnvironment& env, int socketNum)
   :fEnv(env), fOurSocketNum(socketNum),
     fSubChannelHashTable(HashTable::create(ONE_WORD_HASH_KEYS)),
    fServerRequestAlternativeByteHandler(NULL), fServerRequestAlternativeByteHandlerClientData(NULL),
-   fReadErrorOccurred(False), fDeleteMyselfNext(False), fAreInReadHandlerLoop(False), fTCPReadingState(AWAITING_DOLLAR) {
+   fReadErrorOccurred(False), fDeleteMyselfNext(False), fAreInReadHandlerLoop(False),
+   fWriteFailed(False), fWriteFailureTask(NULL), fTCPReadingState(AWAITING_DOLLAR) {
+}
+
+void SocketDescriptor::failWrite() {
+  if (fWriteFailed) return;
+  fWriteFailed = True;
+  fReadErrorOccurred = True;
+  fDeleteMyselfNext = True;
+  // Invalidate kernel I/O immediately; all interfaces sharing this socket
+  // now stop sending. Leave close() to the RTSP connection owner.
+  if (shutdown(fOurSocketNum, SHUT_RDWR) != 0) {
+    int err = errno;
+    fprintf(stderr, "T3.2 RTP TCP shutdown socket=%d errno=%d (%s)\n",
+            fOurSocketNum, err, strerror(err));
+  }
+  // Defer destruction until the RTP/RTCP send stack has unwound. Synchronous
+  // removal could destroy a shared sink while its sendPacket() is iterating.
+  fWriteFailureTask = fEnv.taskScheduler().scheduleDelayedTask(0, finishFailedWrite, this);
+}
+
+void SocketDescriptor::finishFailedWrite(void* clientData) {
+  SocketDescriptor* descriptor = (SocketDescriptor*)clientData;
+  descriptor->fWriteFailureTask = NULL;
+  if (!descriptor->fAreInReadHandlerLoop) delete descriptor;
+  // Otherwise tcpReadHandler() observes fDeleteMyselfNext and deletes it.
 }
 
 SocketDescriptor::~SocketDescriptor() {
+  if (fWriteFailureTask != NULL) fEnv.taskScheduler().unscheduleDelayedTask(fWriteFailureTask);
   fEnv.taskScheduler().turnOffBackgroundReadHandling(fOurSocketNum);
   removeSocketDescription(fEnv, fOurSocketNum);
 
