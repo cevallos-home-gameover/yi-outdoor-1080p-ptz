@@ -171,3 +171,73 @@ jobs:
           name: Fullhan-RTSP-V3.0
           path: rtsp-v3/
           retention-days: 30
+      - name: Export Fullhan multimedia sources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE=analysis/upstream-yi-hack-v5/src/rRTSPServer
+
+          mkdir -p fullhan-sources
+
+          echo "===== EXPORT ORIGINAL PROJECT ====="
+
+          git archive \
+            --format=zip \
+            --output=fullhan-sources/project-source.zip \
+            HEAD
+
+          echo "===== EXPORT EFFECTIVE RTSP SOURCES ====="
+
+          tar \
+            --exclude='*.o' \
+            --exclude='*.a' \
+            --exclude='./live/rRTSPServer' \
+            -czf fullhan-sources/rtsp-live555-source.tar.gz \
+            -C "$BASE" .
+
+          echo "===== SAVE BUILD INFORMATION ====="
+
+          {
+            echo "FULLHAN MULTIMEDIA BUILD"
+            echo
+            echo "PROJECT COMMIT:"
+            git rev-parse HEAD
+
+            echo
+            echo "YI-HACK-V5 COMMIT:"
+            git -C analysis/upstream-yi-hack-v5 rev-parse HEAD
+
+            echo
+            echo "LIVE555 SOURCE SHA256:"
+            sha256sum /tmp/live555.tar.gz
+
+            echo
+            echo "COMPILER:"
+            ~/musl-tc/arm-linux-musleabi-cross/bin/arm-linux-musleabi-gcc --version
+
+            echo
+            echo "BINARY SHA256:"
+            sha256sum rtsp-v3/hack/bin/*
+
+          } > fullhan-sources/BUILD_INFO.txt
+
+          cp .github/workflows/build.yml \
+             fullhan-sources/build.yml
+
+          cd fullhan-sources
+
+          sha256sum \
+            project-source.zip \
+            rtsp-live555-source.tar.gz \
+            BUILD_INFO.txt \
+            build.yml > SHA256SUMS.txt
+
+          ls -lh
+
+      - name: Upload Fullhan multimedia sources
+        uses: actions/upload-artifact@v5
+        with:
+          name: Fullhan-Multimedia-Sources
+          path: fullhan-sources/
+          retention-days: 30
