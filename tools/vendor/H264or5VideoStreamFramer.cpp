@@ -1,3 +1,4 @@
+#include "FullhanMediaClock.hh"
 /**********
 This library is free software; you can redistribute it and/or modify it under
 the terms of the GNU Lesser General Public License as published by the
@@ -1193,7 +1194,7 @@ unsigned H264or5VideoStreamParser::parse() {
       // The audio side gets the same treatment via -DPRES_TIME_CLOCK=1,
       // so both RTP clocks share the wall-clock epoch and stay in sync.
       struct timeval& nextPT = usingSource()->fNextPresentationTime; // alias
-      gettimeofday(&nextPT, NULL);
+      fullhanMediaTime(&nextPT);
     }
     setParseState();
 

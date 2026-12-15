@@ -20,6 +20,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 
 #include "ByteStreamFifoSource.hh"
 #include "presentationTime.hh"
+#include "FullhanMediaClock.hh"
 #include "InputFile.hh"
 #include "GroupsockHelper.hh"
 
@@ -28,6 +29,7 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 
 ////////// ByteStreamFifoSource //////////
 
@@ -38,8 +40,21 @@ ByteStreamFifoSource::createNew(UsageEnvironment& env, char const* fileName,
                                 unsigned preferredFrameSize,
                                 unsigned playTimePerFrame) {
     int flags;
-    FILE* fid = OpenInputFile(env, fileName);
-    if (fid == NULL) return NULL;
+    int fd=open(fileName,O_RDONLY|O_NONBLOCK);
+    if(fd<0) return NULL;
+    FILE* fid=fdopen(fd,"rb");
+    if(!fid){::close(fd);return NULL;}
+    int locked = -1;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        locked = flock(fileno(fid), LOCK_EX | LOCK_NB);
+        if (locked == 0 || (errno != EWOULDBLOCK && errno != EAGAIN)) break;
+        usleep(1000);
+    }
+    if (locked != 0) {
+        env.setResultMsg("T3 video FIFO reader busy");
+        fclose(fid);
+        return NULL;
+    }
 
     // Grow the fifo to 1 MB (kernel default 64 KB): a complete
     // SPS+PPS+IDR chain must FIT WHOLE. At the IR-noise bitrate the
@@ -76,22 +91,20 @@ ByteStreamFifoSource::createNew(UsageEnvironment& env, char const* fileName,
     // fits in the drain window.
     ByteStreamFifoSource* newSource = NULL;
     {
-#define DRAIN_CAP (2048*1024)
+#define DRAIN_CAP (1024*1024)
         unsigned char* drained = new unsigned char[DRAIN_CAP];
         unsigned total = 0;
         unsigned keep = 0, found = 0;
         unsigned chain_sps = 0;
         int attempt;
 
-        /* Drain the fifo and keep the tail from the last complete
-         * SPS->PPS->IDR chain. If no chain is in the window (e.g. the
-         * DESCRIBE's dummy source drained the fifo moments ago), wait for
-         * the producer's next GOP (~2.4 s) instead of giving the client a
-         * mid-GOP join with a data gap. */
-        for (attempt = 0; attempt < 16; attempt++) {
+        /* One nonblocking drain pass. If no complete chain is present,
+         * the asynchronous framer will await future input. Never sleep
+         * for seconds inside the shared audio/video event loop. */
+        for (attempt = 0; attempt < 1; attempt++) {
             while (total < DRAIN_CAP) {
-                size_t n = fread(drained + total, 1, DRAIN_CAP - total, fid);
-                if (n == 0) break;   /* fifo momentarily empty (EAGAIN) */
+                ssize_t n = read(fileno(fid),drained+total,DRAIN_CAP-total);
+                if(n<=0) break;   /* fifo momentarily empty (EAGAIN) */
                 total += (unsigned)n;
             }
 
@@ -116,10 +129,7 @@ ByteStreamFifoSource::createNew(UsageEnvironment& env, char const* fileName,
                 }
             }
             if (found == 2) break;
-            if (attempt < 15) {
-                /* no complete chain yet; give the producer a moment */
-                usleep(200000);
-            }
+            /* No waiting for a GOP inside the shared event loop. */
         }
 
         newSource
@@ -129,7 +139,7 @@ ByteStreamFifoSource::createNew(UsageEnvironment& env, char const* fileName,
             memcpy(newSource->fPendingData, drained + keep, total - keep);
             newSource->fPendingLen = total - keep;
             newSource->fPendingOff = 0;
-            if (debug & 4)
+            if ((debug & 4) && total - keep >= 6)
                 fprintf(stderr, "fifo drain: kept %u bytes from 0x%x (%s), head:"
                         " %02x %02x %02x %02x %02x %02x\n",
                         total - keep, keep,
@@ -254,6 +264,9 @@ void ByteStreamFifoSource::doReadFromFile() {
         if (fFrameSize > fMaxSize) fFrameSize = fMaxSize;
         memcpy(fTo, fPendingData + fPendingOff, fFrameSize);
         fPendingOff += fFrameSize;
+        if (fPendingOff == fPendingLen) {
+            delete[] fPendingData; fPendingData = NULL; fPendingOff = fPendingLen = 0;
+        }
     } else {
         // Try to read as many bytes as will fit in the buffer provided (or "fPreferredFrameSize" if less)
         if (fLimitNumBytesToStream && fNumBytesToStream < (u_int64_t)fMaxSize) {
@@ -309,7 +322,7 @@ void ByteStreamFifoSource::doReadFromFile() {
     if (fPlayTimePerFrame > 0 && fPreferredFrameSize > 0) {
         if (fPresentationTime.tv_sec == 0 && fPresentationTime.tv_usec == 0) {
             // This is the first frame, so use the current time:
-            gettimeofday(&fPresentationTime, NULL);
+            fullhanMediaTime(&fPresentationTime);
         } else {
 #ifndef PRES_TIME_CLOCK
             // Increment by the play time of the previous data:
@@ -318,7 +331,7 @@ void ByteStreamFifoSource::doReadFromFile() {
             fPresentationTime.tv_usec = uSeconds%1000000;
 #else
             // Use system clock to set presentation time
-            gettimeofday(&fPresentationTime, NULL);
+            fullhanMediaTime(&fPresentationTime);
 #endif
         }
 
@@ -328,9 +341,11 @@ void ByteStreamFifoSource::doReadFromFile() {
     } else {
         // We don't know a specific play time duration for this data,
         // so just record the current time as being the 'presentation time':
-        gettimeofday(&fPresentationTime, NULL);
+        fullhanMediaTime(&fPresentationTime);
         fDurationInMicroseconds = fPlayTimePerFrame;
     }
+    fullhanStats().videoBytes+=fFrameSize;
+    fullhanStats().videoPts=(long long)fPresentationTime.tv_sec*1000000+fPresentationTime.tv_usec;
     if (debug & 4) fprintf(stderr, "h264 frame - fPresentationTime, sec = %lld, usec = %lld\n",
                            (long long)fPresentationTime.tv_sec,
                            (long long)fPresentationTime.tv_usec);

@@ -37,11 +37,14 @@ verify_armv6() {
 
 build_fshare2fifo() {
     cd "$REPO/src/fshare2fifo"
-    ${CROSS}-gcc $FLAGS -Wall -o fshare2fifo fshare2fifo.c -lpthread
+    # Remove any pre-existing hard links before building; compile separately.
+    rm -f fshare2fifo f2f_audio
+    ${CROSS}-gcc $FLAGS -Wall -DFULLHAN_DEFAULT_AUDIO=0 -o fshare2fifo fshare2fifo.c -lpthread
+    ${CROSS}-gcc $FLAGS -Wall -DFULLHAN_DEFAULT_AUDIO=1 -o f2f_audio fshare2fifo.c -lpthread
     verify_armv6 fshare2fifo
-    # The audio producer is the same binary under a name whose comm
-    # fits pidof (<= 15 chars); argv[0] dispatch turns on audio mode.
-    cp fshare2fifo f2f_audio
+    verify_armv6 f2f_audio
+    test "$(stat -c %i fshare2fifo)" != "$(stat -c %i f2f_audio)"
+    ! cmp -s fshare2fifo f2f_audio || { echo 'FAIL: producers unexpectedly identical'; exit 1; }
     ls -la fshare2fifo f2f_audio
 }
 
@@ -98,6 +101,14 @@ build_rtspserver() {
     cp "$REPO/tools/vendor/RTPInterface.cpp" "$LIVE/liveMedia/"
     cp "$REPO/tools/vendor/MultiFramedRTPSink.cpp" "$LIVE/liveMedia/"
     cp "$REPO/tools/vendor/H264or5VideoStreamFramer.cpp" "$LIVE/liveMedia/"
+    cp "$REPO/tools/vendor/FullhanMediaClock.hh" "$LIVE/liveMedia/include/"
+    cp "$REPO/tools/vendor/RTCP.cpp" "$LIVE/liveMedia/"
+    cp "$REPO/tools/vendor/RTPSink.cpp" "$LIVE/liveMedia/"
+    cp "$REPO/tools/vendor/MPEGVideoStreamFramer.cpp" "$LIVE/liveMedia/"
+    cp "$REPO/tools/vendor/FullhanAdtsParser.hh" "$LIVE/liveMedia/include/"
+    cp "$REPO/tools/vendor/ADTSAudioFifoSource.hh" "$LIVE/liveMedia/include/"
+    cp "$REPO/tools/vendor/ADTSAudioFifoSource.cpp" "$LIVE/src/"
+    cp "$REPO/tools/vendor/rRTSPServer.cpp" "$LIVE/src/"
     sed -i 's/fFrameRate = 30.0/fFrameRate = 20.0/' "$LIVE/liveMedia/H264or5VideoStreamFramer.cpp"
     # musl 32-bit ARM: time_t is 64-bit; the upstream %ld printf reads only
     # 32 bits, misaligning every subsequent vararg and crashing sprintf.
