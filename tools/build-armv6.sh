@@ -104,6 +104,7 @@ build_rtspserver() {
     cp "$REPO/tools/vendor/FullhanMediaClock.hh" "$LIVE/liveMedia/include/"
     cp "$REPO/tools/vendor/RTCP.cpp" "$LIVE/liveMedia/"
     cp "$REPO/tools/vendor/RTPSink.cpp" "$LIVE/liveMedia/"
+    cp "$REPO/tools/vendor/RTSPServer.cpp" "$LIVE/liveMedia/"
     cp "$REPO/tools/vendor/MPEGVideoStreamFramer.cpp" "$LIVE/liveMedia/"
     cp "$REPO/tools/vendor/FullhanAdtsParser.hh" "$LIVE/liveMedia/include/"
     cp "$REPO/tools/vendor/ADTSAudioFifoSource.hh" "$LIVE/liveMedia/include/"
