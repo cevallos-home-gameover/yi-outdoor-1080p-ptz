@@ -102,13 +102,16 @@ u_int32_t RTPSink::presetNextTimestamp() {
   struct timeval timeNow;
   fullhanMediaTime(&timeNow);
 
-  u_int32_t tsNow = convertToRTPTimestamp(timeNow);
-  if (!groupsockBeingUsed().hasMultipleDestinations()) {
-    // Don't adjust the timestamp stream if we already have another destination ongoing
-    fTimestampBase = tsNow;
-    fNextTimestampHasBeenPreset = True;
-  }
-
+  // Fullhan T3.1: live shared sinks must retain one RTP mapping for their
+  // entire SSRC lifetime. PLAY is also called when a TCP client joins an
+  // already-running sink; Groupsock only knows about UDP destinations.
+  // Even the first PLAY follows an initial RTCP SR in StreamState, so
+  // rebasing here could invalidate an already advertised RTP/NTP mapping.
+  // Return the current estimate for RTP-Info without changing the mapping
+  // or arming the legacy deferred preset. No client count is needed.
+  u_int32_t const tsNow = convertToRTPTimestamp(timeNow);
+  fprintf(stderr, "T3.1 RTP PLAY hz=%u ssrc=%08x packets=%u rebase=0\n",
+          fTimestampFrequency, (unsigned)fSSRC, fPacketCount);
   return tsNow;
 }
 
